@@ -8,7 +8,7 @@ Works in **Singleplayer**, on **modded servers** (with XP & potion buff rewards)
 
 ## Features
 
-- **Live Sync with Anki (via AnkiConnect):** Uses Anki's review queue, including daily deck limits and display order, and writes reviews back to Anki.
+- **Live Sync with Anki (via AnkiConnect):** Uses Anki's review queue, including daily deck limits and display order. When connected, the quiz awards progress and advances once Anki confirms the rating.
 - **Offline Cache:** Once synced, decks, cards, and media are cached locally in `config/ankicraft/`. Offline reviews are automatically synced back the next time Anki is running.
 - **Offline LaTeX Rendering:** Renders inline and display LaTeX (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`, `[latex]...[/latex]`, `\R`, `\N`, `\Z`, `\Q`, `\C`, `align`, etc.) directly via the bundled **JLaTeXMath** library.
 - **Rich Card Content:**

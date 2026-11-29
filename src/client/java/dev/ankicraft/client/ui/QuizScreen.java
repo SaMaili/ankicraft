@@ -1,6 +1,7 @@
 package dev.ankicraft.client.ui;
 
 import dev.ankicraft.client.AnkiManager;
+import dev.ankicraft.client.AnkiManager.RatingResult;
 import dev.ankicraft.client.anki.AnkiModels.AnkiCard;
 import dev.ankicraft.client.anki.AnkiModels.StudyType;
 import dev.ankicraft.client.config.AnkiCraftConfig;
@@ -45,6 +46,7 @@ public class QuizScreen extends Screen {
     private AnkiCard currentCard;
     private CompletableFuture<Boolean> nextCardRefresh;
     private boolean queueRefreshFailed;
+    private boolean ratingPending;
     private List<ContentBlock> questionBlocks = List.of();
     private List<ContentBlock> answerBlocks = List.of();
     private final List<AudioHitbox> audioHitboxes = new ArrayList<>();
@@ -156,6 +158,9 @@ public class QuizScreen extends Screen {
 
         // Top-right utility buttons
         int topBtnY = cardY + 7;
+        if (ratingPending) {
+            return;
+        }
         boolean locked = isGatekeepActive();
         if (currentCard != null && hasAnyAudio()) {
             int audioX = locked ? (cardX + cardW - 62) : (cardX + cardW - 174);
@@ -263,26 +268,42 @@ public class QuizScreen extends Screen {
     }
 
     private void rateCard(int ease) {
-        if (currentCard == null) return;
+        if (currentCard == null || ratingPending || nextCardRefresh != null) return;
         AnkiCard rated = currentCard;
-        this.currentCard = null;
-        undoStack.push(new UndoSnapshot(rated, manager.getStreak(), manager.getReviewedToday()));
-        manager.submitAnswer(rated, ease);
-
-        if (gatekeeping && ease >= 3) {
-            if (onGatekeepPassed != null) {
-                onGatekeepPassed.run();
-            }
-            onClose();
-            return;
-        }
-
-        nextCardRefresh = manager.refreshCards();
+        UndoSnapshot snapshot = new UndoSnapshot(rated, manager.getStreak(), manager.getReviewedToday());
+        ratingPending = true;
         init();
+
+        manager.submitAnswer(rated, ease).whenComplete((rating, error) -> this.minecraft.execute(() -> {
+            ratingPending = false;
+            if (currentCard != rated) {
+                return;
+            }
+            currentCard = null;
+            if (error != null || rating == RatingResult.UNCONFIRMED) {
+                undoBanner = "Anki hat die Bewertung nicht bestätigt.";
+                undoBannerUntilMs = System.currentTimeMillis() + 5000L;
+            } else {
+                if (rating == RatingResult.QUEUED_OFFLINE) {
+                    undoStack.push(snapshot);
+                }
+                if (gatekeeping && ease >= 3 && this.minecraft.gui.screen() == this) {
+                    if (onGatekeepPassed != null) {
+                        onGatekeepPassed.run();
+                    }
+                    onClose();
+                    return;
+                }
+            }
+            nextCardRefresh = manager.refreshCards();
+            if (this.minecraft.gui.screen() == this) {
+                init();
+            }
+        }));
     }
 
     private void undoLastCard() {
-        if (undoStack.isEmpty() || nextCardRefresh != null) return;
+        if (undoStack.isEmpty() || ratingPending || nextCardRefresh != null) return;
         UndoSnapshot snap = undoStack.pop();
         if (!manager.undoLastReview(snap.card(), snap.prevStreak(), snap.prevReviewedToday())) {
             this.undoBanner = "Bereits in Anki gespeichert. In Anki rückgängig machen.";
@@ -313,10 +334,10 @@ public class QuizScreen extends Screen {
     @Override
     public void onClose() {
         manager.getAudioPlayer().stop();
-        if (currentCard != null) {
+        if (currentCard != null && !ratingPending) {
             manager.pushCardToFront(currentCard);
-            currentCard = null;
         }
+        currentCard = null;
         manager.flushAndSaveBeforeClose();
         manager.reportLearningState(false);
         super.onClose();
@@ -324,7 +345,7 @@ public class QuizScreen extends Screen {
 
     @Override
     public boolean shouldCloseOnEsc() {
-        return !isGatekeepActive();
+        return !ratingPending && !isGatekeepActive();
     }
 
     @Override
@@ -358,6 +379,7 @@ public class QuizScreen extends Screen {
 
     @Override
     public boolean keyPressed(KeyEvent event) {
+        if (ratingPending) return true;
         int key = event.key();
         if (event.hasControlDown() && (key == InputConstants.KEY_Z || key == InputConstants.KEY_Y)) {
             undoLastCard();
@@ -575,7 +597,9 @@ public class QuizScreen extends Screen {
             gfx.fill(bx, by, bx + bw, by + 15, 0xDD0369A1);
             gfx.centeredText(font, bannerText, cardX + cardW / 2, by + 3, 0xFFF8FAFC);
         }
-        if (answerShown && currentCard != null) {
+        if (ratingPending) {
+            gfx.centeredText(font, "Speichere Bewertung…", cardX + cardW / 2, cardY + cardH - 27, TEXT_MUTED);
+        } else if (answerShown && currentCard != null) {
             int footerY = cardY + cardH - 34;
             int gap = 8;
             int bw = (cardW - 32 - gap * 3) / 4;

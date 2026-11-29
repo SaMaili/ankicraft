@@ -327,8 +327,27 @@ public class AnkiManager {
         }
     }
 
-    public void submitAnswer(AnkiCard card, int ease) {
-        if (card == null) return;
+    public enum RatingResult { CONFIRMED, QUEUED_OFFLINE, UNCONFIRMED }
+
+    public synchronized CompletableFuture<RatingResult> submitAnswer(AnkiCard card, int ease) {
+        Minecraft mc = Minecraft.getInstance();
+        CompletableFuture<RatingResult> result = syncOperation.thenCompose(ignored -> {
+            if (!ankiConnected) {
+                return CompletableFuture.completedFuture(RatingResult.QUEUED_OFFLINE);
+            }
+            return ankiClient.answerCard(card.cardId, ease)
+                    .thenApply(accepted -> accepted ? RatingResult.CONFIRMED : RatingResult.UNCONFIRMED);
+        }).thenCompose(rating -> mc.submit(() -> {
+            if (rating != RatingResult.UNCONFIRMED) {
+                recordAnswer(card, ease, rating == RatingResult.QUEUED_OFFLINE);
+            }
+            return rating;
+        }));
+        syncOperation = result.handle((rating, error) -> error == null && rating == RatingResult.CONFIRMED);
+        return result;
+    }
+
+    private void recordAnswer(AnkiCard card, int ease, boolean offline) {
         reviewedToday++;
         if (ease >= 3) {
             streak++;
@@ -340,7 +359,7 @@ public class AnkiManager {
             synchronized (cache) {
                 cardQueue.removeIf(queued -> queued.cardId == card.cardId);
                 cache.cards.removeIf(cached -> cached.cardId == card.cardId);
-                if (!ankiConnected) {
+                if (offline) {
                     updateLocalDeckCounts(card, ease, 1);
                     if (ease == 1) {
                         // Preserve offline retries while leaving the answered card's type intact.
@@ -350,8 +369,8 @@ public class AnkiManager {
                         cardQueue.addLast(retry);
                         cache.cards.add(retry);
                     }
+                    cache.pendingReviews.add(new PendingReview(card.cardId, ease, System.currentTimeMillis()));
                 }
-                cache.pendingReviews.add(new PendingReview(card.cardId, ease, System.currentTimeMillis()));
                 cache.save();
             }
         }
