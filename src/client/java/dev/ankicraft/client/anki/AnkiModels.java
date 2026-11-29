@@ -6,6 +6,8 @@ import java.util.List;
 public final class AnkiModels {
     private AnkiModels() {}
 
+    public enum StudyType { NEW, LEARNING, REVIEW }
+
     public static class AnkiDeck {
         public long id;
         public String name;
@@ -21,6 +23,18 @@ public final class AnkiModels {
             this.newCount = newCount;
             this.learnCount = learnCount;
             this.reviewCount = reviewCount;
+        }
+
+        public boolean contains(String deckName) {
+            return deckName != null && (deckName.equals(name) || deckName.startsWith(name + "::"));
+        }
+
+        public int remaining(StudyType type) {
+            return switch (type) {
+                case NEW -> newCount;
+                case LEARNING -> learnCount;
+                case REVIEW -> reviewCount;
+            };
         }
 
         public int totalDue() {
@@ -55,6 +69,14 @@ public final class AnkiModels {
         public List<String> soundFiles = new ArrayList<>();
 
         public AnkiCard() {}
+
+        public StudyType studyType() {
+            return switch (cardType) {
+                case 0 -> StudyType.NEW;
+                case 1, 3 -> StudyType.LEARNING;
+                default -> StudyType.REVIEW;
+            };
+        }
 
         public AnkiCard(long cardId, long noteId, String deckName, String questionHtml, String answerHtml, List<String> nextReviews) {
             this(cardId, noteId, 0L, 2, deckName, questionHtml, answerHtml, nextReviews, List.of());

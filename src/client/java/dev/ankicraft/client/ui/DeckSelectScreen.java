@@ -196,9 +196,9 @@ public class DeckSelectScreen extends Screen {
             manager.onDeckSelectionChanged();
             initialSelectedDecks.clear();
             initialSelectedDecks.addAll(manager.getConfig().selectedDecks);
-            manager.syncNow().thenRun(() -> this.minecraft.execute(() -> {
+            manager.syncNow().thenAccept(ok -> this.minecraft.execute(() -> {
                 if (parent instanceof QuizScreen qs) {
-                    qs.reloadAfterDeckChange();
+                    qs.reloadAfterDeckChange(ok);
                 }
                 onClose();
             }));
@@ -295,9 +295,9 @@ public class DeckSelectScreen extends Screen {
         boolean selectionChanged = !manager.getConfig().selectedDecks.equals(initialSelectedDecks);
         if (selectionChanged) {
             manager.onDeckSelectionChanged();
-            manager.syncNow().thenRun(() -> this.minecraft.execute(() -> {
+            manager.syncNow().thenAccept(ok -> this.minecraft.execute(() -> {
                 if (this.minecraft.gui.screen() instanceof QuizScreen qs) {
-                    qs.reloadAfterDeckChange();
+                    qs.reloadAfterDeckChange(ok);
                 }
             }));
         }

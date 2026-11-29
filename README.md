@@ -8,7 +8,7 @@ Works in **Singleplayer**, on **modded servers** (with XP & potion buff rewards)
 
 ## Features
 
-- **Live Sync with Anki (via AnkiConnect):** Preserves your exact FSRS/SM-2 scheduling and writes all reviews straight back to Anki.
+- **Live Sync with Anki (via AnkiConnect):** Uses Anki's review queue, including daily deck limits and display order, and writes reviews back to Anki.
 - **Offline Cache:** Once synced, decks, cards, and media are cached locally in `config/ankicraft/`. Offline reviews are automatically synced back the next time Anki is running.
 - **Offline LaTeX Rendering:** Renders inline and display LaTeX (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`, `[latex]...[/latex]`, `\R`, `\N`, `\Z`, `\Q`, `\C`, `align`, etc.) directly via the bundled **JLaTeXMath** library.
 - **Rich Card Content:**
@@ -51,7 +51,7 @@ Works in **Singleplayer**, on **modded servers** (with XP & potion buff rewards)
 | **`O`** | Open AnkiCraft settings |
 | **`Space` / `Enter`** | Reveal answer |
 | **`1` / `2` / `3` / `4`** | Rate card: *Again / Hard / Good / Easy* (`Space` also rates *Good*) |
-| **`Ctrl+Z` / `Ctrl+Y`** | Undo last card rating (or last deck selection change) |
+| **`Ctrl+Z` / `Ctrl+Y`** | Undo a rating that is still pending sync or the last deck selection change |
 
 ---
 

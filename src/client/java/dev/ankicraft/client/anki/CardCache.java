@@ -23,6 +23,7 @@ public class CardCache {
     public List<AnkiDeck> decks = new ArrayList<>();
     public List<AnkiCard> cards = new ArrayList<>();
     public List<PendingReview> pendingReviews = new ArrayList<>();
+    public boolean schedulerOrdered;
     public long lastSyncMs = 0L;
 
     public static CardCache load() {

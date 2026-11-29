@@ -5,10 +5,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.ankicraft.AnkiCraftMod;
 import dev.ankicraft.client.anki.AnkiConnectClient;
-import dev.ankicraft.client.anki.AnkiConnectClient.ScheduledCard;
+import dev.ankicraft.client.anki.AnkiConnectClient.StudyQueue;
 import dev.ankicraft.client.anki.AnkiModels.AnkiCard;
 import dev.ankicraft.client.anki.AnkiModels.AnkiDeck;
 import dev.ankicraft.client.anki.AnkiModels.PendingReview;
+import dev.ankicraft.client.anki.AnkiModels.StudyType;
 import dev.ankicraft.client.anki.CardCache;
 import dev.ankicraft.client.anki.SleepCardsClient;
 import dev.ankicraft.client.config.AnkiCraftConfig;
@@ -27,12 +28,10 @@ import net.minecraft.world.entity.player.ChatVisiblity;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.List;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -49,11 +48,11 @@ public class AnkiManager {
     private final AudioPlayer audioPlayer;
 
     private final Deque<AnkiCard> cardQueue = new ArrayDeque<>();
-    private final Set<Long> answeredThisSession = ConcurrentHashMap.newKeySet();
-    private List<AnkiDeck> decks = new ArrayList<>();
+    private volatile List<AnkiDeck> decks = List.of();
+    private volatile List<String> selectedDecks;
+    private volatile CompletableFuture<Boolean> syncOperation = CompletableFuture.completedFuture(false);
 
-    private boolean ankiConnected = false;
-    private boolean syncing = false;
+    private volatile boolean ankiConnected = false;
     private boolean serverSupportsAnkiCraft = false;
 
     private int streak = 0;
@@ -67,6 +66,7 @@ public class AnkiManager {
 
     public AnkiManager() {
         this.config = AnkiCraftConfig.load();
+        this.selectedDecks = List.copyOf(config.selectedDecks);
         this.ankiClient = new AnkiConnectClient(config);
         this.sleepCardsClient = new SleepCardsClient(
                 config,
@@ -79,19 +79,8 @@ public class AnkiManager {
         this.contentRenderer = new CardContentRenderer(latexRenderer, ankiClient);
         this.audioPlayer = new AudioPlayer(ankiClient);
 
-        if (!cache.decks.isEmpty()) {
-            this.decks = new ArrayList<>(cache.decks);
-        }
-        if (!cache.cards.isEmpty()) {
-            List<AnkiCard> copy = new ArrayList<>();
-            for (AnkiCard c : cache.cards) {
-                if (matchesSelectedDecks(c.deckName)) {
-                    copy.add(c);
-                }
-            }
-            Collections.shuffle(copy);
-            cardQueue.addAll(copy);
-        }
+        this.decks = List.copyOf(cache.decks);
+        loadOfflineQueue();
 
         this.sleepCardsClient.start();
     }
@@ -139,9 +128,6 @@ public class AnkiManager {
             l += Math.max(0, d.learnCount);
             r += Math.max(0, d.reviewCount);
         }
-        if (n + l + r == 0 && !cardQueue.isEmpty()) {
-            r = cardQueue.size();
-        }
         return new DueSummary(n, l, r);
     }
 
@@ -150,7 +136,7 @@ public class AnkiManager {
     }
 
     public boolean isSyncing() {
-        return syncing;
+        return !syncOperation.isDone();
     }
 
     public boolean isServerSupportsAnkiCraft() {
@@ -170,86 +156,87 @@ public class AnkiManager {
     }
 
     public int getQueuedCount() {
-        return cardQueue.size();
+        synchronized (cardQueue) {
+            return cardQueue.size();
+        }
     }
 
     public int getPendingReviewCount() {
-        return cache.pendingReviews.size();
+        synchronized (cache) {
+            return cache.pendingReviews.size();
+        }
     }
 
     public CompletableFuture<Boolean> syncNow() {
-        if (syncing) {
-            return CompletableFuture.completedFuture(ankiConnected);
-        }
-        syncing = true;
+        return refreshCards(config.autoSyncAnkiWeb);
+    }
 
-        return ankiClient.testConnection().thenCompose(connected -> {
-            this.ankiConnected = connected;
-            if (!connected) {
-                syncing = false;
-                return CompletableFuture.completedFuture(false);
+    public CompletableFuture<Boolean> refreshCards() {
+        return refreshCards(false);
+    }
+
+    private synchronized CompletableFuture<Boolean> refreshCards(boolean syncAnkiWeb) {
+        List<String> selection = selectedDecks;
+        // Serialize deck navigation, queue reads and answers against the same Anki collection.
+        syncOperation = syncOperation.thenCompose(ignored -> ankiClient.testConnection())
+                .thenCompose(connected -> {
+                    ankiConnected = connected;
+                    if (!connected) {
+                        loadOfflineQueue();
+                        return CompletableFuture.completedFuture(false);
+                    }
+                    synchronized (cardQueue) {
+                        cardQueue.clear();
+                    }
+                    return flushPendingReviews()
+                            .thenCompose(ignored -> syncAnkiWeb
+                                    ? ankiClient.syncAnkiWeb().thenApply(ok -> (Void) null)
+                                    : CompletableFuture.completedFuture(null))
+                            .thenCompose(ignored -> ankiClient.fetchDecks())
+                            .thenCompose(fetchedDecks -> {
+                                List<AnkiDeck> studyDecks = getStudyDecks(fetchedDecks, selection);
+                                AnkiDeck preferred = currentStudyDeck;
+                                if (preferred != null) {
+                                    studyDecks.sort(Comparator.comparing(deck -> deck.id != preferred.id));
+                                }
+                                return ankiClient.fetchStudyQueue(studyDecks)
+                                        .thenApply(queue -> publishStudyQueue(selection, fetchedDecks, queue));
+                            });
+                }).exceptionally(error -> {
+                    AnkiCraftMod.LOGGER.warn("Could not refresh Anki's review queue", error);
+                    return false;
+                });
+        return syncOperation;
+    }
+
+    private boolean publishStudyQueue(List<String> selection, List<AnkiDeck> fetchedDecks, StudyQueue queue) {
+        synchronized (cardQueue) {
+            if (!selection.equals(selectedDecks)) {
+                return false;
             }
-
-            return flushPendingReviews()
-                    .thenCompose(v -> config.autoSyncAnkiWeb
-                            ? ankiClient.syncAnkiWeb().thenApply(ok -> (Void) null)
-                            : CompletableFuture.completedFuture(null))
-                    .thenCompose(v -> ankiClient.fetchDecks())
-                    .thenCompose(fetchedDecks -> {
-                        this.decks = new ArrayList<>(fetchedDecks);
-                        cache.decks = new ArrayList<>(fetchedDecks);
-                        List<AnkiDeck> studyDecks = getStudyDecks();
-                        if (currentStudyDeck != null && studyDecks.stream().noneMatch(d -> d.id == currentStudyDeck.id)) {
-                            currentStudyDeck = null;
-                        }
-                        DueSummary summary = getDueSummary();
-                        if (summary.total() == 0) {
-                            return CompletableFuture.completedFuture(List.<AnkiCard>of());
-                        }
-                        boolean includeNew = summary.newCount() > 0;
-                        int limit = Math.min(60, Math.max(1, summary.total()));
-                        return ankiClient.fetchDueCards(config.selectedDecks, includeNew, limit);
-                    })
-                    .thenCompose(fetchedCards -> ankiClient.fetchNextScheduledCard(getStudyDecks(), currentStudyDeck)
-                            .thenApply(scheduled -> {
-                                List<AnkiCard> filtered = new ArrayList<>();
-                                for (AnkiCard card : fetchedCards) {
-                                    if (!matchesSelectedDecks(card.deckName) || answeredThisSession.contains(card.cardId)) {
-                                        continue;
-                                    }
-                                    if (card.deckId == 0L) {
-                                        card.deckId = resolveDeckId(card.deckName);
-                                    }
-                                    filtered.add(card);
-                                }
-                                List<AnkiCard> shuffled = new ArrayList<>(filtered);
-                                Collections.shuffle(shuffled);
-                                synchronized (cardQueue) {
-                                    cardQueue.clear();
-                                    if (scheduled != null && scheduled.card() != null
-                                            && matchesSelectedDecks(scheduled.card().deckName)) {
-                                        currentStudyDeck = scheduled.studyDeck();
-                                        AnkiCard head = scheduled.card();
-                                        if (head.deckId == 0L) {
-                                            head.deckId = resolveDeckId(head.deckName);
-                                        }
-                                        shuffled.removeIf(c -> c.cardId == head.cardId);
-                                        cardQueue.addFirst(head);
-                                    }
-                                    cardQueue.addAll(shuffled);
-                                }
-                                cache.cards = new ArrayList<>(filtered);
-                                cache.lastSyncMs = System.currentTimeMillis();
-                                cache.save();
-                                syncing = false;
-                                return true;
-                            }))
-                    .exceptionally(ex -> {
-                        AnkiCraftMod.LOGGER.warn("AnkiCraft sync failed", ex);
-                        syncing = false;
-                        return false;
-                    });
-        });
+            decks = List.copyOf(fetchedDecks);
+            currentStudyDeck = queue == null ? null : queue.deck();
+            List<AnkiCard> cards = queue == null ? List.of() : queue.cards();
+            synchronized (cache) {
+                // Do not advance past the scheduler head if Anki has yet to accept its answer.
+                if (!cards.isEmpty() && cache.pendingReviews.stream()
+                        .anyMatch(review -> review.cardId == cards.getFirst().cardId)) {
+                    return false;
+                }
+                for (AnkiCard card : cards) {
+                    if (card.deckId == 0L) {
+                        card.deckId = resolveDeckId(card.deckName);
+                    }
+                }
+                cardQueue.addAll(cards);
+                cache.decks = new ArrayList<>(fetchedDecks);
+                cache.cards = new ArrayList<>(cards);
+                cache.schedulerOrdered = true;
+                cache.lastSyncMs = System.currentTimeMillis();
+                cache.save();
+            }
+            return true;
+        }
     }
 
     private CompletableFuture<Void> flushPendingReviews() {
@@ -262,7 +249,7 @@ public class AnkiManager {
         }
 
         CompletableFuture<Void> chain = CompletableFuture.completedFuture(null);
-        List<PendingReview> succeeded = Collections.synchronizedList(new ArrayList<>());
+        List<PendingReview> succeeded = new ArrayList<>();
         for (PendingReview pr : toFlush) {
             chain = chain.thenCompose(v -> ankiClient.answerCard(pr.cardId, pr.ease).thenAccept(ok -> {
                 if (ok) succeeded.add(pr);
@@ -279,32 +266,27 @@ public class AnkiManager {
     }
 
     public void onDeckSelectionChanged() {
-        currentStudyDeck = null;
         synchronized (cardQueue) {
-            cardQueue.removeIf(c -> !matchesSelectedDecks(c.deckName));
+            selectedDecks = List.copyOf(config.selectedDecks);
+            currentStudyDeck = null;
+            cardQueue.removeIf(card -> !matchesSelectedDecks(card.deckName));
         }
     }
 
     public boolean matchesSelectedDecks(String deckName) {
-        if (config.selectedDecks == null || config.selectedDecks.isEmpty()) {
+        List<String> selection = selectedDecks;
+        if (selection.isEmpty()) {
             return true;
         }
-        if (deckName == null || deckName.isEmpty()) {
-            return false;
-        }
-        for (String sel : config.selectedDecks) {
-            if (deckName.equals(sel) || deckName.startsWith(sel + "::")) {
-                return true;
-            }
-        }
-        return false;
+        return selection.stream().anyMatch(name -> deckName != null
+                && (deckName.equals(name) || deckName.startsWith(name + "::")));
     }
 
     public AnkiCard pollNextCard() {
         synchronized (cardQueue) {
             while (!cardQueue.isEmpty()) {
-                AnkiCard next = cardQueue.pollFirst();
-                if (next != null && matchesSelectedDecks(next.deckName)) {
+                AnkiCard next = cardQueue.removeFirst();
+                if (matchesSelectedDecks(next.deckName) && (ankiConnected || offlineCardAllowed(next))) {
                     return next;
                 }
             }
@@ -312,31 +294,35 @@ public class AnkiManager {
         }
     }
 
-    public void requeueCard(AnkiCard card) {
-        if (card == null) return;
-        synchronized (cardQueue) {
-            cardQueue.addLast(card);
-        }
-    }
-
     public void pushCardToFront(AnkiCard card) {
-        if (card == null) return;
+        if (card == null || !matchesSelectedDecks(card.deckName)) return;
         synchronized (cardQueue) {
+            cardQueue.removeIf(queued -> queued.cardId == card.cardId);
             cardQueue.addFirst(card);
         }
     }
 
-    public void undoLastReview(AnkiCard card, int previousStreak, int previousReviewedToday) {
-        this.streak = Math.max(0, previousStreak);
-        this.reviewedToday = Math.max(0, previousReviewedToday);
-        if (card != null) {
-            answeredThisSession.remove(card.cardId);
+    public boolean undoLastReview(AnkiCard card, int previousStreak, int previousReviewedToday) {
+        if (isSyncing()) {
+            return false;
+        }
+        synchronized (cardQueue) {
             synchronized (cache) {
-                cache.pendingReviews.removeIf(pr -> pr.cardId == card.cardId);
-                if (cache.cards.stream().noneMatch(c -> c.cardId == card.cardId)) {
-                    cache.cards.add(card);
+                int index = cache.pendingReviews.size() - 1;
+                if (index < 0 || cache.pendingReviews.get(index).cardId != card.cardId) {
+                    return false;
+                }
+                PendingReview review = cache.pendingReviews.remove(index);
+                streak = Math.max(0, previousStreak);
+                reviewedToday = Math.max(0, previousReviewedToday);
+                cardQueue.removeIf(queued -> queued.cardId == card.cardId);
+                cache.cards.removeIf(cached -> cached.cardId == card.cardId);
+                cache.cards.addFirst(card);
+                if (!ankiConnected) {
+                    updateLocalDeckCounts(card, review.ease, -1);
                 }
                 cache.save();
+                return true;
             }
         }
     }
@@ -344,50 +330,30 @@ public class AnkiManager {
     public void submitAnswer(AnkiCard card, int ease) {
         if (card == null) return;
         reviewedToday++;
-
         if (ease >= 3) {
             streak++;
-            answeredThisSession.add(card.cardId);
-        } else if (ease == 2) {
-            answeredThisSession.add(card.cardId);
         } else if (ease == 1) {
             streak = 0;
-            answeredThisSession.remove(card.cardId);
-            requeueCard(card);
         }
 
-        // Remove from offline cache list if not 'Again', and always persist cache
-        synchronized (cache) {
-            if (ease > 1) {
-                cache.cards.removeIf(c -> c.cardId == card.cardId);
-            }
-            cache.save();
-        }
-        updateLocalDeckCounts(card, ease);
-
-        // Send to AnkiConnect or queue offline
-        if (ankiConnected) {
-            ankiClient.answerCard(card.cardId, ease).thenAccept(ok -> {
-                if (!ok) {
-                    queueOfflineReview(card.cardId, ease);
-                } else if (Boolean.TRUE.equals(ankiClient.getSchedulerApiSupported())) {
-                    ankiClient.fetchNextScheduledCard(getStudyDecks(), currentStudyDeck).thenAccept(scheduled -> {
-                        if (scheduled != null && scheduled.card() != null) {
-                            currentStudyDeck = scheduled.studyDeck();
-                            AnkiCard next = scheduled.card();
-                            if (next.deckId == 0L) {
-                                next.deckId = resolveDeckId(next.deckName);
-                            }
-                            synchronized (cardQueue) {
-                                cardQueue.removeIf(c -> c.cardId == next.cardId);
-                                cardQueue.addFirst(next);
-                            }
-                        }
-                    });
+        synchronized (cardQueue) {
+            synchronized (cache) {
+                cardQueue.removeIf(queued -> queued.cardId == card.cardId);
+                cache.cards.removeIf(cached -> cached.cardId == card.cardId);
+                if (!ankiConnected) {
+                    updateLocalDeckCounts(card, ease, 1);
+                    if (ease == 1) {
+                        // Preserve offline retries while leaving the answered card's type intact.
+                        int learningType = card.cardType == 2 || card.cardType == 3 ? 3 : 1;
+                        AnkiCard retry = new AnkiCard(card.cardId, card.noteId, card.deckId, learningType,
+                                card.deckName, card.questionHtml, card.answerHtml, card.nextReviews, card.soundFiles);
+                        cardQueue.addLast(retry);
+                        cache.cards.add(retry);
+                    }
                 }
-            });
-        } else {
-            queueOfflineReview(card.cardId, ease);
+                cache.pendingReviews.add(new PendingReview(card.cardId, ease, System.currentTimeMillis()));
+                cache.save();
+            }
         }
 
         // Report answer event to SleepCards private server
@@ -420,67 +386,68 @@ public class AnkiManager {
         }
     }
 
-    private void queueOfflineReview(long cardId, int ease) {
-        synchronized (cache) {
-            cache.pendingReviews.add(new PendingReview(cardId, ease, System.currentTimeMillis()));
-            cache.save();
+    private void loadOfflineQueue() {
+        synchronized (cardQueue) {
+            synchronized (cache) {
+                cardQueue.clear();
+                for (AnkiCard card : cache.cards) {
+                    if (matchesSelectedDecks(card.deckName) && offlineCardAllowed(card)) {
+                        cardQueue.addLast(card);
+                    }
+                }
+            }
         }
     }
 
-    private void updateLocalDeckCounts(AnkiCard card, int ease) {
-        if (card == null || card.deckName == null) {
-            return;
+    private boolean offlineCardAllowed(AnkiCard card) {
+        if (cache.schedulerOrdered) {
+            return true;
         }
-        for (AnkiDeck d : decks) {
-            if (card.deckName.equals(d.name) || card.deckName.startsWith(d.name + "::")) {
-                if (ease == 1) {
-                    if (card.cardType == 0 && d.newCount > 0) {
-                        d.newCount--;
-                        d.learnCount++;
-                    } else if (card.cardType == 2 && d.reviewCount > 0) {
-                        d.reviewCount--;
-                        d.learnCount++;
-                    }
-                } else {
-                    if (card.cardType == 0) {
-                        if (d.newCount > 0) d.newCount--;
-                    } else if (card.cardType == 1 || card.cardType == 3) {
-                        if (d.learnCount > 0) d.learnCount--;
-                    } else {
-                        if (d.reviewCount > 0) d.reviewCount--;
+        // Older caches contain raw search results, so check their last known deck counts.
+        boolean knownDeck = false;
+        for (AnkiDeck deck : decks) {
+            if (deck.name.equals(card.deckName)) {
+                knownDeck = true;
+            }
+            if (deck.contains(card.deckName) && matchesSelectedDecks(deck.name)
+                    && deck.remaining(card.studyType()) <= 0) {
+                return false;
+            }
+        }
+        return knownDeck;
+    }
+
+    private void updateLocalDeckCounts(AnkiCard card, int ease, int direction) {
+        for (AnkiDeck deck : decks) {
+            if (!deck.contains(card.deckName)) continue;
+            switch (card.studyType()) {
+                case NEW -> deck.newCount = Math.max(0, deck.newCount - direction);
+                case REVIEW -> deck.reviewCount = Math.max(0, deck.reviewCount - direction);
+                case LEARNING -> {
+                    if (ease != 1) {
+                        deck.learnCount = Math.max(0, deck.learnCount - direction);
                     }
                 }
+            }
+            if (ease == 1 && card.studyType() != StudyType.LEARNING) {
+                deck.learnCount = Math.max(0, deck.learnCount + direction);
             }
         }
     }
 
     private List<AnkiDeck> getStudyDecks() {
+        return getStudyDecks(decks, selectedDecks);
+    }
+
+    private static List<AnkiDeck> getStudyDecks(List<AnkiDeck> decks, List<String> selection) {
         List<AnkiDeck> result = new ArrayList<>();
-        if (config.selectedDecks.isEmpty()) {
-            for (AnkiDeck d : decks) {
-                if (!d.name.contains("::")) {
-                    result.add(d);
-                }
-            }
-            return result.isEmpty() ? new ArrayList<>(decks) : result;
-        }
-        for (AnkiDeck d : decks) {
-            if (config.selectedDecks.contains(d.name) && !hasSelectedAncestor(d.name)) {
-                result.add(d);
+        for (AnkiDeck deck : decks) {
+            if (selection.isEmpty() ? !deck.name.contains("::") : selection.contains(deck.name)
+                    && selection.stream().noneMatch(parent -> deck.name.startsWith(parent + "::"))) {
+                result.add(deck);
             }
         }
         return result;
-    }
-
-    private boolean hasSelectedAncestor(String deckName) {
-        int idx = 0;
-        while ((idx = deckName.indexOf("::", idx)) != -1) {
-            if (config.selectedDecks.contains(deckName.substring(0, idx))) {
-                return true;
-            }
-            idx += 2;
-        }
-        return false;
     }
 
     private long resolveDeckId(String deckName) {
@@ -563,18 +530,7 @@ public class AnkiManager {
         config.save();
         sleepCardsClient.wakeWorker();
         if (ankiConnected) {
-            flushPendingReviews()
-                    .thenCompose(v -> config.autoSyncAnkiWeb
-                            ? ankiClient.syncAnkiWeb()
-                            : CompletableFuture.completedFuture(false))
-                    .thenCompose(v -> ankiClient.fetchDecks())
-                    .thenAccept(fetchedDecks -> {
-                        if (fetchedDecks != null && !fetchedDecks.isEmpty()) {
-                            this.decks = new ArrayList<>(fetchedDecks);
-                            cache.decks = new ArrayList<>(fetchedDecks);
-                            cache.save();
-                        }
-                    });
+            syncNow();
         }
     }
 
@@ -587,15 +543,7 @@ public class AnkiManager {
     }
 
     public void openServerChallengeQuiz(Minecraft mc) {
-        boolean needSync = getQueuedCount() == 0;
         mc.gui.setScreen(new QuizScreen(true, null));
-        if (needSync) {
-            syncNow().thenRun(() -> mc.execute(() -> {
-                if (mc.gui.screen() instanceof QuizScreen qs) {
-                    qs.reloadAfterDeckChange();
-                }
-            }));
-        }
     }
 
     public boolean isSleepCardsChallengeActive() {

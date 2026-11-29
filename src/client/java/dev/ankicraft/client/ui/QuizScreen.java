@@ -2,6 +2,7 @@ package dev.ankicraft.client.ui;
 
 import dev.ankicraft.client.AnkiManager;
 import dev.ankicraft.client.anki.AnkiModels.AnkiCard;
+import dev.ankicraft.client.anki.AnkiModels.StudyType;
 import dev.ankicraft.client.config.AnkiCraftConfig;
 import dev.ankicraft.client.render.CardContentParser;
 import dev.ankicraft.client.render.CardContentParser.AudioBlock;
@@ -22,6 +23,7 @@ import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 
 public class QuizScreen extends Screen {
     private static final int BG_CARD = 0xEE0F172A;
@@ -41,6 +43,8 @@ public class QuizScreen extends Screen {
     private final Deque<UndoSnapshot> undoStack = new ArrayDeque<>();
 
     private AnkiCard currentCard;
+    private CompletableFuture<Boolean> nextCardRefresh;
+    private boolean queueRefreshFailed;
     private List<ContentBlock> questionBlocks = List.of();
     private List<ContentBlock> answerBlocks = List.of();
     private final List<AudioHitbox> audioHitboxes = new ArrayList<>();
@@ -66,11 +70,13 @@ public class QuizScreen extends Screen {
             heldKeys.add(InputConstants.KEY_SPACE);
         }
         manager.reportLearningState(true);
-        loadNextCard();
+        nextCardRefresh = manager.refreshCards();
     }
 
-    public void reloadAfterDeckChange() {
-        loadNextCard();
+    public void reloadAfterDeckChange(boolean refreshed) {
+        manager.getAudioPlayer().stop();
+        currentCard = null;
+        nextCardRefresh = CompletableFuture.completedFuture(refreshed);
         init();
     }
 
@@ -92,7 +98,9 @@ public class QuizScreen extends Screen {
         } else {
             this.questionBlocks = List.of();
             this.answerBlocks = List.of();
-            manager.reportNoDueCards();
+            if (!queueRefreshFailed) {
+                manager.reportNoDueCards();
+            }
         }
     }
 
@@ -103,6 +111,10 @@ public class QuizScreen extends Screen {
                 return;
             }
         }
+    }
+
+    private static Component dueLabel(String label, boolean current) {
+        return Component.literal(label).withStyle(style -> style.withUnderlined(current));
     }
 
     private static String extractAnswerPortion(String answerHtml) {
@@ -164,13 +176,13 @@ public class QuizScreen extends Screen {
         }
 
         int footerY = cardY + cardH - 34;
+        if (nextCardRefresh != null) {
+            return;
+        }
         if (currentCard == null) {
             addRenderableWidget(Button.builder(Component.literal("Mit Anki syncen"), btn -> {
-                btn.active = false;
-                manager.syncNow().thenRun(() -> this.minecraft.execute(() -> {
-                    loadNextCard();
-                    init();
-                }));
+                nextCardRefresh = manager.syncNow();
+                init();
             }).bounds(cardX + cardW / 2 - 110, footerY, 130, 22).build());
 
             addRenderableWidget(Button.builder(Component.literal("Schließen"), btn -> onClose())
@@ -265,18 +277,21 @@ public class QuizScreen extends Screen {
             return;
         }
 
-        // Keep quizzing continuously until the user closes with K / Esc / X
-        loadNextCard();
+        nextCardRefresh = manager.refreshCards();
         init();
     }
 
     private void undoLastCard() {
-        if (undoStack.isEmpty()) return;
+        if (undoStack.isEmpty() || nextCardRefresh != null) return;
         UndoSnapshot snap = undoStack.pop();
+        if (!manager.undoLastReview(snap.card(), snap.prevStreak(), snap.prevReviewedToday())) {
+            this.undoBanner = "Bereits in Anki gespeichert. In Anki rückgängig machen.";
+            this.undoBannerUntilMs = System.currentTimeMillis() + 2500L;
+            return;
+        }
         if (currentCard != null) {
             manager.pushCardToFront(currentCard);
         }
-        manager.undoLastReview(snap.card(), snap.prevStreak(), snap.prevReviewedToday());
         this.currentCard = snap.card();
         this.answerShown = true;
         this.scrollY = 0;
@@ -292,7 +307,7 @@ public class QuizScreen extends Screen {
     }
 
     public boolean isGatekeepActive() {
-        return gatekeeping && currentCard != null;
+        return gatekeeping && (currentCard != null || nextCardRefresh != null);
     }
 
     @Override
@@ -320,6 +335,12 @@ public class QuizScreen extends Screen {
     @Override
     public void tick() {
         super.tick();
+        if (nextCardRefresh != null && nextCardRefresh.isDone() && !manager.isSyncing()) {
+            queueRefreshFailed = !nextCardRefresh.join() && manager.isAnkiConnected();
+            nextCardRefresh = null;
+            loadNextCard();
+            init();
+        }
         if (!heldKeys.isEmpty()) {
             heldKeys.removeIf(k -> !InputConstants.isKeyDown(k));
         }
@@ -479,8 +500,12 @@ public class QuizScreen extends Screen {
         }
 
         // Content area
-        if (currentCard == null) {
-            gfx.centeredText(font, "Keine fälligen Karten im ausgewählten Deck!", cardX + cardW / 2, cardY + cardH / 2 - 18, 0xFFF8FAFC);
+        if (nextCardRefresh != null) {
+            gfx.centeredText(font, "Lade Karten aus Anki…", cardX + cardW / 2, cardY + cardH / 2 - 2, TEXT_MUTED);
+        } else if (currentCard == null) {
+            String message = queueRefreshFailed ? "Ankis Warteschlange konnte nicht geladen werden."
+                    : "Keine fälligen Karten im ausgewählten Deck!";
+            gfx.centeredText(font, message, cardX + cardW / 2, cardY + cardH / 2 - 18, 0xFFF8FAFC);
             String hint = manager.isAnkiConnected()
                     ? "Wähle ein anderes Deck oder synchronisiere erneut."
                     : "Starte Anki Desktop (mit AnkiConnect) und klicke auf Sync.";
@@ -528,11 +553,12 @@ public class QuizScreen extends Screen {
         int sepW = font.width("  ");
         int totalW = font.width(newStr) + sepW + font.width(learnStr) + sepW + font.width(revStr) + font.width(totalStr);
         int dx = cardX + (cardW - totalW) / 2;
-        gfx.text(font, newStr, dx, dueBarY, ACCENT_SKY, false);
+        StudyType currentType = currentCard == null || nextCardRefresh != null ? null : currentCard.studyType();
+        gfx.text(font, dueLabel(newStr, currentType == StudyType.NEW), dx, dueBarY, ACCENT_SKY, false);
         dx += font.width(newStr) + sepW;
-        gfx.text(font, learnStr, dx, dueBarY, ACCENT_ROSE, false);
+        gfx.text(font, dueLabel(learnStr, currentType == StudyType.LEARNING), dx, dueBarY, ACCENT_ROSE, false);
         dx += font.width(learnStr) + sepW;
-        gfx.text(font, revStr, dx, dueBarY, ACCENT_EMERALD, false);
+        gfx.text(font, dueLabel(revStr, currentType == StudyType.REVIEW), dx, dueBarY, ACCENT_EMERALD, false);
         dx += font.width(revStr);
         gfx.text(font, totalStr, dx, dueBarY, TEXT_MUTED, false);
 

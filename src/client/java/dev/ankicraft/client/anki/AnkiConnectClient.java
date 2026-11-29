@@ -5,6 +5,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import dev.ankicraft.AnkiCraftMod;
 import dev.ankicraft.client.anki.AnkiModels.AnkiCard;
 import dev.ankicraft.client.anki.AnkiModels.AnkiDeck;
@@ -18,9 +19,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -32,7 +35,6 @@ public class AnkiConnectClient {
             .connectTimeout(Duration.ofSeconds(2))
             .build();
     private final AnkiCraftConfig config;
-    private volatile Boolean schedulerApiSupported = null;
 
     public AnkiConnectClient(AnkiCraftConfig config) {
         this.config = config;
@@ -92,136 +94,114 @@ public class AnkiConnectClient {
         });
     }
 
-    public record ScheduledCard(AnkiCard card, AnkiDeck studyDeck) {}
+    public record StudyQueue(AnkiDeck deck, List<AnkiCard> cards) {}
 
-    public Boolean getSchedulerApiSupported() {
-        return schedulerApiSupported;
-    }
-
-    /**
-     * Queries AnkiConnect's /api/v1 scheduler API for the exact next card in Anki's
-     * native queue (respecting new-card limits, ordering, and sibling burying).
-     */
-    public CompletableFuture<ScheduledCard> fetchNextScheduledCard(List<AnkiDeck> studyDecks, AnkiDeck currentStudyDeck) {
-        if (Boolean.FALSE.equals(schedulerApiSupported)) {
-            return CompletableFuture.completedFuture(null);
-        }
-        CompletableFuture<ScheduledCard> next = currentStudyDeck == null
-                ? CompletableFuture.completedFuture(null)
-                : readQueueHead(currentStudyDeck);
-        for (AnkiDeck deck : studyDecks) {
-            if (currentStudyDeck != null && deck.id == currentStudyDeck.id) continue;
-            next = next.thenCompose(card -> card != null
-                    ? CompletableFuture.completedFuture(card)
-                    : selectStudyDeck(deck).thenCompose(v -> readQueueHead(deck)));
-        }
-        return next.thenApply(res -> {
-            schedulerApiSupported = Boolean.TRUE;
-            return res;
-        }).exceptionally(ex -> {
-            if (schedulerApiSupported == null) {
-                schedulerApiSupported = Boolean.FALSE;
-                AnkiCraftMod.LOGGER.info("AnkiConnect /api/v1 scheduler API not available, using standard findCards fallback.");
+    public CompletableFuture<StudyQueue> fetchStudyQueue(List<AnkiDeck> studyDecks) {
+        return fetchStudyQueue(studyDecks, false).exceptionallyCompose(error -> {
+            Throwable cause = error instanceof CompletionException ? error.getCause() : error;
+            if (cause instanceof SchedulerUnavailableException) {
+                return fetchStudyQueue(studyDecks, true);
             }
-            return null;
+            return CompletableFuture.failedFuture(cause);
         });
     }
 
-    private CompletableFuture<ScheduledCard> readQueueHead(AnkiDeck deck) {
-        return queueHead().thenCompose(cardId -> cardId == null
-                ? CompletableFuture.completedFuture(null)
-                : renderScheduledCard(deck, cardId));
+    private CompletableFuture<StudyQueue> fetchStudyQueue(List<AnkiDeck> studyDecks, boolean legacy) {
+        CompletableFuture<StudyQueue> queue = CompletableFuture.completedFuture(null);
+        for (AnkiDeck deck : studyDecks) {
+            queue = queue.thenCompose(found -> {
+                if (found != null) {
+                    return CompletableFuture.completedFuture(found);
+                }
+                CompletableFuture<JsonArray> ids = legacy ? readReviewerHead(deck) : readSchedulerQueue(deck);
+                return ids.thenCompose(this::fetchCardsInOrder)
+                        .thenApply(cards -> {
+                            // A queue is only valid for the deck that was selected for it.
+                            if (cards.stream().anyMatch(card -> !deck.contains(card.deckName))) {
+                                throw new IllegalStateException("Anki returned cards from outside " + deck.name);
+                            }
+                            return cards.isEmpty() ? null : new StudyQueue(deck, cards);
+                        });
+            });
+        }
+        return queue;
     }
 
-    private CompletableFuture<JsonElement> selectStudyDeck(AnkiDeck deck) {
+    private CompletableFuture<JsonArray> readSchedulerQueue(AnkiDeck deck) {
         JsonObject reference = new JsonObject();
         reference.addProperty("id", Long.toString(deck.id));
-        JsonObject params = new JsonObject();
-        params.addProperty("view", "deckOverview");
-        params.add("deck", reference);
-        return invokeScheduler("application.navigate", params);
+        JsonObject navigation = new JsonObject();
+        navigation.addProperty("view", "deckOverview");
+        navigation.add("deck", reference);
+
+        JsonObject request = new JsonObject();
+        request.addProperty("fetchLimit", 60);
+        return invokeScheduler("application.navigate", navigation)
+                .thenCompose(ignored -> invokeScheduler("scheduling.getQueue", request))
+                .thenApply(result -> {
+                    JsonArray ids = new JsonArray();
+                    for (JsonElement entry : result.getAsJsonObject().getAsJsonArray("cards")) {
+                        ids.add(entry.getAsJsonObject().get("cardId").getAsLong());
+                    }
+                    return ids;
+                });
     }
 
-    private CompletableFuture<String> queueHead() {
+    private CompletableFuture<JsonArray> readReviewerHead(AnkiDeck deck) {
         JsonObject params = new JsonObject();
-        params.addProperty("fetchLimit", 1);
-        return invokeScheduler("scheduling.getQueue", params).thenApply(result -> {
-            JsonArray cards = result.getAsJsonObject().getAsJsonArray("cards");
-            return cards.isEmpty() ? null : cards.get(0).getAsJsonObject().get("cardId").getAsString();
+        params.addProperty("name", deck.name);
+        // Older AnkiConnect versions expose the scheduler's head through the desktop reviewer.
+        return invoke("guiDeckReview", params).thenCompose(opened -> {
+            if (opened == null || opened.isJsonNull() || !opened.getAsBoolean()) {
+                return CompletableFuture.completedFuture(new JsonArray());
+            }
+            return invoke("guiReviewActive", null)
+                    .thenCompose(active -> active.getAsBoolean()
+                            ? invoke("guiCurrentCard", null)
+                            : CompletableFuture.completedFuture(null))
+                    .handle((card, error) -> invoke("guiDeckOverview", params).thenApply(ignored -> {
+                        if (error != null) {
+                            throw new CompletionException(error);
+                        }
+                        JsonArray ids = new JsonArray();
+                        if (card != null && !card.isJsonNull()) {
+                            ids.add(card.getAsJsonObject().get("cardId").getAsLong());
+                        }
+                        return ids;
+                    })).thenCompose(result -> result);
         });
     }
 
-    private CompletableFuture<ScheduledCard> renderScheduledCard(AnkiDeck studyDeck, String cardId) {
-        JsonArray ids = new JsonArray();
-        ids.add(Long.parseLong(cardId));
+    private CompletableFuture<List<AnkiCard>> fetchCardsInOrder(JsonArray ids) {
+        if (ids.isEmpty()) {
+            return CompletableFuture.completedFuture(List.of());
+        }
         JsonObject params = new JsonObject();
         params.add("cards", ids);
         return invoke("cardsInfo", params).thenApply(info -> {
-            if (info == null || !info.isJsonArray() || info.getAsJsonArray().isEmpty()) {
-                return null;
-            }
-            JsonObject obj = info.getAsJsonArray().get(0).getAsJsonObject();
-            AnkiCard parsed = parseCardObject(obj);
-            if (parsed == null) {
-                return null;
-            }
-            if (!parsed.deckName.equals(studyDeck.name) && !parsed.deckName.startsWith(studyDeck.name + "::")) {
-                return null;
-            }
-            return new ScheduledCard(parsed, studyDeck);
-        });
-    }
-
-    public CompletableFuture<List<AnkiCard>> fetchDueCards(List<String> selectedDecks, int limit) {
-        return fetchDueCards(selectedDecks, true, limit);
-    }
-
-    public CompletableFuture<List<AnkiCard>> fetchDueCards(List<String> selectedDecks, boolean includeNew, int limit) {
-        StringBuilder query = new StringBuilder();
-        if (selectedDecks != null && !selectedDecks.isEmpty()) {
-            query.append("(");
-            for (int i = 0; i < selectedDecks.size(); i++) {
-                if (i > 0) query.append(" OR ");
-                String escaped = selectedDecks.get(i).replace("\"", "\\\"");
-                query.append("deck:\"").append(escaped).append("\"");
-            }
-            query.append(") ");
-        }
-        query.append(includeNew ? "(is:due OR is:new)" : "is:due");
-
-        JsonObject findParams = new JsonObject();
-        findParams.addProperty("query", query.toString());
-
-        return invoke("findCards", findParams).thenCompose(idsEl -> {
-            if (idsEl == null || !idsEl.isJsonArray()) {
-                return CompletableFuture.completedFuture(List.of());
-            }
-            JsonArray allIds = idsEl.getAsJsonArray();
-            if (allIds.isEmpty()) {
-                return CompletableFuture.completedFuture(List.of());
-            }
-            JsonArray slice = new JsonArray();
-            int count = Math.min(limit, allIds.size());
-            for (int i = 0; i < count; i++) {
-                slice.add(allIds.get(i));
-            }
-            JsonObject infoParams = new JsonObject();
-            infoParams.add("cards", slice);
-
-            return invoke("cardsInfo", infoParams).thenApply(infoEl -> {
-                List<AnkiCard> cards = new ArrayList<>();
-                if (infoEl == null || !infoEl.isJsonArray()) return cards;
-
-                for (JsonElement el : infoEl.getAsJsonArray()) {
-                    if (!el.isJsonObject()) continue;
-                    AnkiCard card = parseCardObject(el.getAsJsonObject());
-                    if (card != null) {
-                        cards.add(card);
-                    }
+            Map<Long, AnkiCard> byId = new HashMap<>();
+            for (JsonElement entry : info.getAsJsonArray()) {
+                AnkiCard card = parseCardObject(entry.getAsJsonObject());
+                if (card != null) {
+                    byId.put(card.cardId, card);
                 }
-                return cards;
-            });
+            }
+            List<AnkiCard> ordered = new ArrayList<>();
+            for (JsonElement id : ids) {
+                AnkiCard card = byId.get(id.getAsLong());
+                if (card == null) {
+                    throw new IllegalStateException("Anki's queue changed while loading cards");
+                }
+                ordered.add(card);
+            }
+            return ordered;
         });
+    }
+
+    private static class SchedulerUnavailableException extends RuntimeException {
+        private SchedulerUnavailableException(String message) {
+            super(message);
+        }
     }
 
     private static AnkiCard parseCardObject(JsonObject obj) {
@@ -231,7 +211,7 @@ public class AnkiConnectClient {
         }
         long noteId = obj.has("note") ? obj.get("note").getAsLong() : 0L;
         long deckId = obj.has("deckId") ? obj.get("deckId").getAsLong() : 0L;
-        int cardType = obj.has("type") ? obj.get("type").getAsInt() : 2;
+        int cardType = getInt(obj, "type", 2);
         String deckName = obj.has("deckName") ? obj.get("deckName").getAsString() : "Default";
         String qHtml = obj.has("question") ? obj.get("question").getAsString() : "";
         String aHtml = obj.has("answer") ? obj.get("answer").getAsString() : "";
@@ -318,12 +298,28 @@ public class AnkiConnectClient {
 
         return http.sendAsync(request.build(), HttpResponse.BodyHandlers.ofString())
                 .thenApply(resp -> {
+                    if (schedulerApi && (resp.statusCode() == 404 || resp.statusCode() == 405)) {
+                        throw new SchedulerUnavailableException("AnkiConnect /api/v1 is unavailable");
+                    }
                     if (resp.statusCode() != 200) {
                         throw new RuntimeException("AnkiConnect HTTP " + resp.statusCode());
                     }
-                    JsonObject json = JsonParser.parseString(resp.body()).getAsJsonObject();
+                    JsonElement payload = JsonParser.parseString(resp.body());
+                    if (schedulerApi && (!payload.isJsonObject() || !payload.getAsJsonObject().has("jsonrpc"))) {
+                        throw new SchedulerUnavailableException("AnkiConnect returned a legacy response");
+                    }
+                    JsonObject json = payload.getAsJsonObject();
                     JsonElement error = json.get("error");
                     if (error != null && !error.isJsonNull()) {
+                        if (schedulerApi && error.isJsonObject()) {
+                            JsonObject rpcError = error.getAsJsonObject();
+                            if (getInt(rpcError, "code", 0) == -32601
+                                    || (rpcError.get("data") instanceof JsonObject data
+                                    && data.get("type") instanceof JsonPrimitive type
+                                    && "unsupportedCapability".equals(type.getAsString()))) {
+                                throw new SchedulerUnavailableException("AnkiConnect scheduler method is unavailable");
+                            }
+                        }
                         String message = error.isJsonObject()
                                 ? error.getAsJsonObject().get("message").getAsString()
                                 : error.getAsString();
