@@ -18,6 +18,9 @@
 			"dev.ankicraft.client.AnkiCraftClient"
 		]
 	},
+	"mixins": [
+		{ "config": "ankicraft.client.mixins.json", "environment": "client" }
+	],
 	"depends": {
 		"fabricloader": ">=0.20.1",
 		"minecraft": "~26.3",
